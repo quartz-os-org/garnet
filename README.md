@@ -23,7 +23,9 @@ notifications and can delegate to existing providers.
 Boot an isolated x86-64 QEMU guest with garnet as PID 1. Start a
 harmless test service through quartz-core, observe its status and exit,
 check bounded restart behavior, and verify clean shutdown. Keep the
-systemd profile available while developing the garnet profile.
+existing GNOME preview available for desktop reference while developing
+the garnet profile. The first quartz service API implementation uses
+garnet directly.
 
 This repository starts with the design. The supervisor and VM integration
 are pending.
