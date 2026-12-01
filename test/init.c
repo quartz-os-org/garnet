@@ -10,6 +10,8 @@ int main(void)
         return 2;
     if (mount("devtmpfs", "/dev", "devtmpfs", 0, NULL) < 0)
         perror("test init: mount devtmpfs");
+    if (mount("proc", "/proc", "proc", 0, NULL) < 0)
+        perror("test init: mount proc");
     if (mount("cgroup2", "/sys/fs/cgroup", "cgroup2", 0, NULL) < 0)
         perror("test init: mount cgroup2");
     int console = open("/dev/console", O_RDWR);

@@ -6,6 +6,7 @@ SBINDIR ?= $(PREFIX)/sbin
 CORE ?= ../quartz-core
 LIB ?= ../libquartz
 CONTRACT ?= ../quartz-contract
+SECURITY ?= ../quartz-security
 FLAGS = $(CPPFLAGS) $(CFLAGS) -std=c17 -Wall -Wextra -Wpedantic
 
 .PHONY: all install check vm check-vm
@@ -24,8 +25,8 @@ $(BUILD):
 $(BUILD)/garnet: garnet.c manifest.c manifest.h control.h | $(BUILD)
 	$(CC) $(FLAGS) $(LDFLAGS) -o "$@" garnet.c manifest.c
 
-$(BUILD)/quartz-core: $(CORE)/core.c control.h manifest.h $(LIB)/local.h $(LIB)/quartz.h | $(BUILD)
-	$(CC) $(FLAGS) $(LDFLAGS) -I. -I$(LIB) -o "$@" "$<"
+$(BUILD)/quartz-core: $(CORE)/core.c $(SECURITY)/policy.c $(SECURITY)/policy.h control.h manifest.h $(LIB)/local.h $(LIB)/quartz.h | $(BUILD)
+	$(CC) $(FLAGS) $(LDFLAGS) -I. -I$(LIB) -I$(SECURITY) -o "$@" "$<" "$(SECURITY)/policy.c"
 
 $(BUILD)/service-smoke: $(CONTRACT)/service-smoke.c $(LIB)/quartz.c $(LIB)/quartz.h $(LIB)/local.h | $(BUILD)
 	$(CC) $(FLAGS) $(LDFLAGS) -I$(LIB) -o "$@" "$<" "$(LIB)/quartz.c"
@@ -40,10 +41,10 @@ vm:
 	$(MAKE) BUILD="$(abspath $(BUILD))/vm" LDFLAGS="$(LDFLAGS) -static" all \
 		"$(abspath $(BUILD))/vm/init" "$(abspath $(BUILD))/vm/fixture" \
 		"$(abspath $(BUILD))/vm/quartz-core" "$(abspath $(BUILD))/vm/service-smoke"
-	mkdir -p "$(BUILD)/vm/dev" "$(BUILD)/vm/run" "$(BUILD)/vm/sys/fs/cgroup"
+	mkdir -p "$(BUILD)/vm/dev" "$(BUILD)/vm/proc" "$(BUILD)/vm/run" "$(BUILD)/vm/sys/fs/cgroup"
 	guile --no-auto-compile compile-manifest.scm test/services.scm > "$(BUILD)/vm/services.tsv"
 	"$(BUILD)/vm/garnet" --check "$(BUILD)/vm/services.tsv"
-	cd "$(BUILD)/vm" && printf '%s\n' init garnet quartz-core service-smoke fixture services.tsv dev run sys sys/fs sys/fs/cgroup | \
+	cd "$(BUILD)/vm" && printf '%s\n' init garnet quartz-core service-smoke fixture services.tsv dev proc run sys sys/fs sys/fs/cgroup | \
 		cpio --quiet -o -H newc > ../garnet-initramfs.cpio
 
 check-vm: vm
