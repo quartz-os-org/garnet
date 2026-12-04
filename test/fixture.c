@@ -1,8 +1,10 @@
 #define _POSIX_C_SOURCE 200809L
+#include "quartz.h"
 #include <limits.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 
 static void terminate(int signal)
@@ -42,13 +44,23 @@ static int leave_group(int notify)
 
 int main(int argc, char **argv)
 {
-    (void)argv;
     if (argc > 1) {
+        if (strcmp(argv[1], "session-probe") == 0) {
+            const char *runtime = getenv("XDG_RUNTIME_DIR");
+            const char *bus = getenv("DBUS_SESSION_BUS_ADDRESS");
+            if (!runtime || strcmp(runtime, "/run/user/65534") || !bus ||
+                strcmp(bus, "unix:path=/run/user/65534/bus") || !getenv("QUARTZ_SESSION_ID"))
+                return 3;
+            printf("session service running as %lu\n", (unsigned long)getuid());
+            fflush(stdout);
+        }
         for (;;)
             pause();
     }
-    if (access("/run/garnet-test-crash", F_OK) == 0)
+    if (access("/run/garnet-test-crash", F_OK) == 0) {
+        fputs("garnet fixture forced failure\n", stderr);
         return 1;
+    }
     struct sigaction action = {.sa_handler = terminate};
     sigemptyset(&action.sa_mask);
     if (sigaction(SIGTERM, &action, NULL) < 0)
@@ -65,7 +77,7 @@ int main(int argc, char **argv)
         return 2;
     if (leave_group((int)notify) < 0)
         return 2;
-    if (write((int)notify, "R", 1) != 1)
+    if (quartz_service_ready() != QUARTZ_OK)
         return 2;
     close((int)notify);
     for (;;)

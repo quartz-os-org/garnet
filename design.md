@@ -25,7 +25,8 @@ serial recovery console available if boot-critical services fail.
 
 garnet tracks stopped, starting, ready, stopping, and failed states. Simple
 services become ready when exec succeeds. Services with a genuine readiness
-condition signal it over an inherited pipe. A child dying before readiness
+condition signal it over an inherited socket using `quartz_service_ready`.
+A child dying before readiness
 fails its start. Required dependents wait for readiness and stop when their
 dependency loses readiness. Explicit stop suppresses restart.
 

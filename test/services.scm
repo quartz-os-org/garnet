@@ -42,3 +42,18 @@
   (requires ("example"))
   (exec "/fixture")
   (args ("leaf")))
+
+(service
+  (id "session-probe")
+  (scope session)
+  (uid 0)
+  (gid 65534)
+  (mode manual)
+  (ready exec)
+  (start-ms 5000)
+  (stop-ms 1000)
+  (retries 0)
+  (window-ms 60000)
+  (requires ())
+  (exec "/fixture")
+  (args ("session-probe")))

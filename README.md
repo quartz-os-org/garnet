@@ -1,5 +1,13 @@
 # garnet
 
+## Service logging
+
+Garnet captures combined service stdout and stderr and records service starts
+and exits with the service ID, UID, and session. The supervisor queues up to
+64 records and forwards them over a private channel to quartz-core. If the
+queue fills, the oldest records are dropped and garnet reports the count to
+core. Supervision does not wait for the log reader.
+
 See [the garnet and quartz-core design](design.md) for boot, supervision,
 authorization, and the first VM acceptance tests.
 

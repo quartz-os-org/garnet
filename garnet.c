@@ -21,7 +21,12 @@
 #include <time.h>
 #include <unistd.h>
 
-enum { INSTANCE_LIMIT = 256, EVENT_LIMIT = 128 };
+enum { INSTANCE_LIMIT = 256, SESSION_LIMIT = 64, EVENT_LIMIT = 128, LOG_LIMIT = 64, LOG_SIZE = 512 };
+
+struct registered_session {
+    uint32_t uid;
+    uint32_t id;
+};
 
 struct instance {
     const struct definition *definition;
@@ -30,6 +35,7 @@ struct instance {
     gid_t gid;
     pid_t pid;
     int notify;
+    int output;
     enum garnet_state state;
     bool wanted;
     bool eligible;
@@ -50,12 +56,60 @@ struct instance {
 struct supervisor {
     struct manifest manifest;
     struct instance instances[INSTANCE_LIMIT];
+    struct registered_session sessions[SESSION_LIMIT];
+    uint32_t last_session;
     const char *cgroups;
     bool running;
     bool boot_failed;
     uint64_t sequence;
     unsigned char events[EVENT_LIMIT][GARNET_REPLY_SIZE];
+    char logs[LOG_LIMIT][LOG_SIZE];
+    size_t log_head;
+    size_t log_count;
+    unsigned long long log_dropped;
 };
+
+static void record_log(struct supervisor *sup, const struct instance *instance,
+                       const char *kind, const char *text, size_t length)
+{
+    if (sup->log_count == LOG_LIMIT) {
+        ++sup->log_dropped;
+        sup->log_head = (sup->log_head + 1) % LOG_LIMIT;
+        --sup->log_count;
+    }
+    size_t slot = (sup->log_head + sup->log_count++) % LOG_LIMIT;
+    char *line = sup->logs[slot];
+    size_t offset = (size_t)snprintf(line, LOG_SIZE, "%s uid=%u session=%u %s: ",
+                                    instance->definition->id, instance->uid, instance->session, kind);
+    if (length && text[length - 1] == '\n')
+        --length;
+    for (size_t i = 0; i < length && offset + 2 < LOG_SIZE; ++i) {
+        unsigned char byte = (unsigned char)text[i];
+        line[offset++] = byte >= 32 && byte < 127 ? (char)byte : '.';
+    }
+    line[offset++] = '\n';
+    line[offset] = '\0';
+}
+
+static void flush_logs(struct supervisor *sup, int socket_fd)
+{
+    if (socket_fd < 0)
+        return;
+    if (sup->log_dropped) {
+        char notice[96];
+        int length = snprintf(notice, sizeof notice, "garnet: dropped %llu log records\n", sup->log_dropped);
+        if (send(socket_fd, notice, (size_t)length, MSG_DONTWAIT | MSG_NOSIGNAL) < 0)
+            return;
+        sup->log_dropped = 0;
+    }
+    while (sup->log_count) {
+        const char *line = sup->logs[sup->log_head];
+        if (send(socket_fd, line, strlen(line), MSG_DONTWAIT | MSG_NOSIGNAL) < 0)
+            return;
+        sup->log_head = (sup->log_head + 1) % LOG_LIMIT;
+        --sup->log_count;
+    }
+}
 
 static void write_u32(unsigned char *bytes, uint32_t value)
 {
@@ -185,28 +239,39 @@ static int pass_descriptor(const char *variable, int fd)
     return setenv(variable, value, 1);
 }
 
-static pid_t spawn_core(const char *path, int *control)
+static pid_t spawn_core(const char *path, int *control, int *log_socket)
 {
     int sockets[2];
+    int logs[2];
     if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sockets) < 0)
         return -1;
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, logs) < 0) {
+        close(sockets[0]);
+        close(sockets[1]);
+        return -1;
+    }
     pid_t child = fork();
     if (!child) {
         close(sockets[0]);
+        close(logs[0]);
         child_setup();
-        if (pass_descriptor("GARNET_CONTROL_FD", sockets[1]) < 0)
+        if (pass_descriptor("GARNET_CONTROL_FD", sockets[1]) < 0 ||
+            pass_descriptor("GARNET_LOG_FD", logs[1]) < 0)
             _exit(126);
         execl(path, path, (char *)NULL);
         perror(path);
         _exit(127);
     }
     close(sockets[1]);
+    close(logs[1]);
     if (child < 0) {
         close(sockets[0]);
+        close(logs[0]);
         return -1;
     }
     (void)setpgid(child, child);
     *control = sockets[0];
+    *log_socket = logs[0];
     return child;
 }
 
@@ -231,7 +296,7 @@ static struct instance *get_instance(struct supervisor *supervisor,
     if (!create || !unused)
         return NULL;
     *unused = (struct instance){
-        .definition = definition, .uid = uid, .session = session, .notify = -1,
+        .definition = definition, .uid = uid, .session = session, .notify = -1, .output = -1,
         .gid = definition->gid
     };
     return unused;
@@ -318,12 +383,30 @@ static void record_failure(struct instance *instance, long long now)
 static void start_service(struct supervisor *supervisor, struct instance *instance)
 {
     const struct definition *definition = instance->definition;
+    bool registered = false;
+    for (size_t i = 0; instance->session && i < SESSION_LIMIT; ++i) {
+        if (supervisor->sessions[i].uid == instance->uid &&
+            supervisor->sessions[i].id == instance->session) {
+            registered = true;
+            break;
+        }
+    }
     int pipes[2];
-    if (pipe2(pipes, O_CLOEXEC | O_NONBLOCK) < 0) {
-        perror("garnet: readiness pipe");
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, pipes) < 0) {
+        perror("garnet: readiness channel");
         record_failure(instance, milliseconds());
         return;
     }
+    int output[2];
+    if (pipe2(output, O_CLOEXEC) < 0) {
+        perror("garnet: service output pipe");
+        close(pipes[0]);
+        close(pipes[1]);
+        record_failure(instance, milliseconds());
+        return;
+    }
+    if (fcntl(output[0], F_SETFL, O_NONBLOCK) < 0)
+        goto fail;
     if (supervisor->cgroups) {
         size_t slot = (size_t)(instance - supervisor->instances);
         snprintf(instance->cgroup, sizeof instance->cgroup, "%s/service-%zu",
@@ -337,6 +420,10 @@ static void start_service(struct supervisor *supervisor, struct instance *instan
     pid_t child = fork();
     if (child == 0) {
         close(pipes[0]);
+        close(output[0]);
+        if (dup2(output[1], STDOUT_FILENO) < 0 || dup2(output[1], STDERR_FILENO) < 0)
+            child_failure(pipes[1], "garnet: redirect service output");
+        close(output[1]);
         child_setup();
         /* Join before exec so every descendant starts inside the same cgroup. */
         if (instance->cgroup[0] &&
@@ -345,6 +432,16 @@ static void start_service(struct supervisor *supervisor, struct instance *instan
         }
         if (definition->notify && pass_descriptor("GARNET_READY_FD", pipes[1]) < 0)
             child_failure(pipes[1], "garnet: pass readiness descriptor");
+        if (registered) {
+            char runtime[32], bus[64], session[16];
+            snprintf(runtime, sizeof runtime, "/run/user/%u", instance->uid);
+            snprintf(bus, sizeof bus, "unix:path=%s/bus", runtime);
+            snprintf(session, sizeof session, "%u", instance->session);
+            if (setenv("XDG_RUNTIME_DIR", runtime, 1) < 0 ||
+                setenv("DBUS_SESSION_BUS_ADDRESS", bus, 1) < 0 ||
+                setenv("QUARTZ_SESSION_ID", session, 1) < 0)
+                child_failure(pipes[1], "garnet: session environment");
+        }
         uid_t uid = definition->scope == SYSTEM ? definition->uid : instance->uid;
         if ((geteuid() == 0 && setgroups(0, NULL) < 0) ||
             setgid(instance->gid) < 0 || setuid(uid) < 0) {
@@ -361,14 +458,19 @@ static void start_service(struct supervisor *supervisor, struct instance *instan
         goto fail;
     }
     close(pipes[1]);
+    close(output[1]);
     (void)setpgid(child, child);
     instance->pid = child;
     instance->notify = pipes[0];
+    instance->output = output[0];
+    record_log(supervisor, instance, "start", "", 0);
     instance->state = GARNET_STARTING;
     instance->deadline = milliseconds() + definition->start_ms;
     return;
 
 fail:
+    close(output[0]);
+    close(output[1]);
     close(pipes[0]);
     close(pipes[1]);
     (void)retire_cgroup(instance);
@@ -535,6 +637,35 @@ static void handle_request(struct supervisor *supervisor, int fd)
     }
     uint32_t uid = read_u32(message + GARNET_UID);
     uint32_t session = read_u32(message + GARNET_SESSION);
+    if (operation == GARNET_REGISTER_SESSION) {
+        if (!uid || uid == UINT32_MAX || session)
+            goto reply;
+        response[1] = GARNET_BUSY;
+        if (!supervisor->running || supervisor->last_session == UINT32_MAX - 1)
+            goto reply;
+        for (size_t i = 0; i < SESSION_LIMIT; ++i) {
+            if (!supervisor->sessions[i].id) {
+                uint32_t id = ++supervisor->last_session;
+                supervisor->sessions[i] = (struct registered_session){uid, id};
+                write_u32(response + GARNET_REPLY_SESSION, id);
+                response[1] = GARNET_OK;
+                break;
+            }
+        }
+        goto reply;
+    }
+    if (operation == GARNET_CHECK_SESSION) {
+        if (!uid || uid == UINT32_MAX || !session || session == UINT32_MAX)
+            goto reply;
+        response[1] = GARNET_NOT_FOUND;
+        for (size_t i = 0; i < SESSION_LIMIT; ++i) {
+            if (supervisor->sessions[i].uid == uid && supervisor->sessions[i].id == session) {
+                response[1] = GARNET_OK;
+                break;
+            }
+        }
+        goto reply;
+    }
     if (operation == GARNET_NEXT_EVENT) {
         /* Reconnecting peers can resume or detect they need to refresh status. */
         uint64_t cursor = ((uint64_t)uid << 32) | session;
@@ -550,6 +681,11 @@ static void handle_request(struct supervisor *supervisor, int fd)
         if (!uid || uid == UINT32_MAX || session == UINT32_MAX ||
             (session == 0) != (operation == GARNET_END_USER))
             goto reply;
+        for (size_t i = 0; i < SESSION_LIMIT; ++i) {
+            if (supervisor->sessions[i].uid == uid &&
+                (operation == GARNET_END_USER || supervisor->sessions[i].id == session))
+                supervisor->sessions[i] = (struct registered_session){0};
+        }
         for (size_t i = 0; i < INSTANCE_LIMIT; ++i) {
             struct instance *instance = &supervisor->instances[i];
             if (!instance->definition || instance->uid != uid ||
@@ -608,7 +744,22 @@ reply:
     (void)send(fd, response, sizeof response, MSG_NOSIGNAL | MSG_DONTWAIT);
 }
 
-static void reap(struct supervisor *supervisor, pid_t *core, int *control,
+static void drain_output(struct supervisor *sup, struct instance *instance)
+{
+    char buffer[384];
+    /* Cap work per service so a chatty app cannot starve the supervisor. */
+    for (int i = 0; i < 8 && instance->output >= 0; ++i) {
+        ssize_t size = read(instance->output, buffer, sizeof buffer);
+        if (size > 0)
+            record_log(sup, instance, "output", buffer, (size_t)size);
+        else if (size == 0 || (errno != EAGAIN && errno != EINTR))
+            close_fd(&instance->output);
+        else
+            break;
+    }
+}
+
+static void reap(struct supervisor *supervisor, pid_t *core, int *control, int *log_socket,
                  long long *core_retry)
 {
     for (;;) {
@@ -621,6 +772,12 @@ static void reap(struct supervisor *supervisor, pid_t *core, int *control,
         for (size_t i = 0; i < INSTANCE_LIMIT; ++i) {
             struct instance *instance = &supervisor->instances[i];
             if (instance->pid == pid) {
+                drain_output(supervisor, instance);
+                close_fd(&instance->output);
+                char status[32];
+                int length = snprintf(status, sizeof status, "%s=%d",
+                                      child.si_code == CLD_EXITED ? "code" : "signal", child.si_status);
+                record_log(supervisor, instance, "exit", status, (size_t)length);
                 instance->exited = true;
                 instance->exit_kind = child.si_code == CLD_EXITED ? 1 : 2;
                 instance->exit_value = (unsigned char)child.si_status;
@@ -632,6 +789,7 @@ static void reap(struct supervisor *supervisor, pid_t *core, int *control,
             kill(-pid, SIGKILL);
             *core = 0;
             close_fd(control);
+            close_fd(log_socket);
             *core_retry = milliseconds() + 1000;
         }
         int status;
@@ -689,13 +847,15 @@ static void supervise(struct supervisor *supervisor, int signal_fd, const char *
 {
     pid_t core = 0;
     int control = -1;
+    int log_socket = -1;
     long long core_retry = 0;
     long long shutdown_deadline = 0;
+    bool core_stopping = false;
     supervisor->running = true;
     while (supervisor->running || services_live(supervisor) || core) {
         long long now = milliseconds();
         if (supervisor->running && !core && now >= core_retry) {
-            core = spawn_core(core_path, &control);
+            core = spawn_core(core_path, &control, &log_socket);
             if (core < 0) {
                 perror("garnet: spawn quartz-core");
                 core = 0;
@@ -706,23 +866,31 @@ static void supervise(struct supervisor *supervisor, int signal_fd, const char *
         publish_changes(supervisor);
         if (supervisor->boot_failed)
             supervisor->running = false;
-        if (!supervisor->running && !shutdown_deadline) {
-            shutdown_deadline = now + 2000;
-            if (core)
-                kill(-core, SIGTERM);
+        flush_logs(supervisor, log_socket);
+        if (!supervisor->running && !services_live(supervisor) && !shutdown_deadline) {
+            /* Give core time to receive the last service exit records. */
+            shutdown_deadline = now + 250;
         }
-        if (shutdown_deadline && core && now >= shutdown_deadline)
-            kill(-core, SIGKILL);
+        if (shutdown_deadline && core && now >= shutdown_deadline) {
+            kill(-core, core_stopping ? SIGKILL : SIGTERM);
+            core_stopping = true;
+            shutdown_deadline = now + 2000;
+        }
 
-        struct pollfd events[INSTANCE_LIMIT + 2] = {
+        struct pollfd events[2 * INSTANCE_LIMIT + 2] = {
             {signal_fd, POLLIN, 0}, {control, POLLIN, 0}
         };
-        for (size_t i = 0; i < INSTANCE_LIMIT; ++i)
+        for (size_t i = 0; i < INSTANCE_LIMIT; ++i) {
             events[i + 2] = (struct pollfd){
                 supervisor->instances[i].definition ? supervisor->instances[i].notify : -1,
                 POLLIN, 0
             };
-        if (poll(events, INSTANCE_LIMIT + 2, 100) < 0 && errno != EINTR) {
+            events[i + INSTANCE_LIMIT + 2] = (struct pollfd){
+                supervisor->instances[i].definition ? supervisor->instances[i].output : -1,
+                POLLIN, 0
+            };
+        }
+        if (poll(events, 2 * INSTANCE_LIMIT + 2, 100) < 0 && errno != EINTR) {
             perror("garnet: poll");
             supervisor->running = false;
         }
@@ -736,7 +904,10 @@ static void supervise(struct supervisor *supervisor, int signal_fd, const char *
         for (size_t i = 0; i < INSTANCE_LIMIT; ++i)
             if (events[i + 2].revents)
                 readiness(&supervisor->instances[i]);
-        reap(supervisor, &core, &control, &core_retry);
+        for (size_t i = 0; i < INSTANCE_LIMIT; ++i)
+            if (events[i + INSTANCE_LIMIT + 2].revents)
+                drain_output(supervisor, &supervisor->instances[i]);
+        reap(supervisor, &core, &control, &log_socket, &core_retry);
         publish_changes(supervisor);
         if (supervisor->running && control >= 0 && (events[1].revents & POLLIN))
             handle_request(supervisor, control);
