@@ -21,12 +21,7 @@
 #include <time.h>
 #include <unistd.h>
 
-enum { INSTANCE_LIMIT = 256, SESSION_LIMIT = 64, EVENT_LIMIT = 128, LOG_LIMIT = 64, LOG_SIZE = 512 };
-
-struct registered_session {
-    uint32_t uid;
-    uint32_t id;
-};
+enum { INSTANCE_LIMIT = 256, EVENT_LIMIT = 128, LOG_LIMIT = 64, LOG_SIZE = 512 };
 
 struct instance {
     const struct definition *definition;
@@ -56,8 +51,6 @@ struct instance {
 struct supervisor {
     struct manifest manifest;
     struct instance instances[INSTANCE_LIMIT];
-    struct registered_session sessions[SESSION_LIMIT];
-    uint32_t last_session;
     const char *cgroups;
     bool running;
     bool boot_failed;
@@ -128,7 +121,7 @@ static void describe(const struct instance *instance, unsigned char *reply)
     reply[2] = instance->state;
     reply[3] = (unsigned char)instance->retries;
     write_u32(reply + GARNET_REPLY_UID, instance->uid);
-    write_u32(reply + GARNET_REPLY_SESSION, instance->session);
+    write_u32(reply + GARNET_REPLY_SCOPE, instance->session);
     reply[GARNET_REPLY_EXIT] = instance->exit_kind;
     reply[GARNET_REPLY_EXIT + 1] = instance->exit_value;
     memcpy(reply + GARNET_REPLY_ID, instance->definition->id,
@@ -383,14 +376,6 @@ static void record_failure(struct instance *instance, long long now)
 static void start_service(struct supervisor *supervisor, struct instance *instance)
 {
     const struct definition *definition = instance->definition;
-    bool registered = false;
-    for (size_t i = 0; instance->session && i < SESSION_LIMIT; ++i) {
-        if (supervisor->sessions[i].uid == instance->uid &&
-            supervisor->sessions[i].id == instance->session) {
-            registered = true;
-            break;
-        }
-    }
     int pipes[2];
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, pipes) < 0) {
         perror("garnet: readiness channel");
@@ -432,15 +417,13 @@ static void start_service(struct supervisor *supervisor, struct instance *instan
         }
         if (definition->notify && pass_descriptor("GARNET_READY_FD", pipes[1]) < 0)
             child_failure(pipes[1], "garnet: pass readiness descriptor");
-        if (registered) {
-            char runtime[32], bus[64], session[16];
-            snprintf(runtime, sizeof runtime, "/run/user/%u", instance->uid);
-            snprintf(bus, sizeof bus, "unix:path=%s/bus", runtime);
-            snprintf(session, sizeof session, "%u", instance->session);
-            if (setenv("XDG_RUNTIME_DIR", runtime, 1) < 0 ||
-                setenv("DBUS_SESSION_BUS_ADDRESS", bus, 1) < 0 ||
-                setenv("QUARTZ_SESSION_ID", session, 1) < 0)
-                child_failure(pipes[1], "garnet: session environment");
+        if (instance->session) {
+            char scope[16];
+            snprintf(scope, sizeof scope, "%u", instance->session);
+            if (setenv("GARNET_SCOPE_ID", scope, 1) < 0)
+                child_failure(pipes[1], "garnet: process scope");
+        } else if (unsetenv("GARNET_SCOPE_ID") < 0) {
+            child_failure(pipes[1], "garnet: clear process scope");
         }
         uid_t uid = definition->scope == SYSTEM ? definition->uid : instance->uid;
         if ((geteuid() == 0 && setgroups(0, NULL) < 0) ||
@@ -636,36 +619,7 @@ static void handle_request(struct supervisor *supervisor, int fd)
         goto reply;
     }
     uint32_t uid = read_u32(message + GARNET_UID);
-    uint32_t session = read_u32(message + GARNET_SESSION);
-    if (operation == GARNET_REGISTER_SESSION) {
-        if (!uid || uid == UINT32_MAX || session)
-            goto reply;
-        response[1] = GARNET_BUSY;
-        if (!supervisor->running || supervisor->last_session == UINT32_MAX - 1)
-            goto reply;
-        for (size_t i = 0; i < SESSION_LIMIT; ++i) {
-            if (!supervisor->sessions[i].id) {
-                uint32_t id = ++supervisor->last_session;
-                supervisor->sessions[i] = (struct registered_session){uid, id};
-                write_u32(response + GARNET_REPLY_SESSION, id);
-                response[1] = GARNET_OK;
-                break;
-            }
-        }
-        goto reply;
-    }
-    if (operation == GARNET_CHECK_SESSION) {
-        if (!uid || uid == UINT32_MAX || !session || session == UINT32_MAX)
-            goto reply;
-        response[1] = GARNET_NOT_FOUND;
-        for (size_t i = 0; i < SESSION_LIMIT; ++i) {
-            if (supervisor->sessions[i].uid == uid && supervisor->sessions[i].id == session) {
-                response[1] = GARNET_OK;
-                break;
-            }
-        }
-        goto reply;
-    }
+    uint32_t session = read_u32(message + GARNET_SCOPE);
     if (operation == GARNET_NEXT_EVENT) {
         /* Reconnecting peers can resume or detect they need to refresh status. */
         uint64_t cursor = ((uint64_t)uid << 32) | session;
@@ -677,19 +631,14 @@ static void handle_request(struct supervisor *supervisor, int fd)
             memcpy(response, supervisor->events[cursor % EVENT_LIMIT], sizeof response);
         goto reply;
     }
-    if (operation == GARNET_END_SESSION || operation == GARNET_END_USER) {
+    if (operation == GARNET_STOP_SCOPE || operation == GARNET_STOP_UID) {
         if (!uid || uid == UINT32_MAX || session == UINT32_MAX ||
-            (session == 0) != (operation == GARNET_END_USER))
+            (session == 0) != (operation == GARNET_STOP_UID))
             goto reply;
-        for (size_t i = 0; i < SESSION_LIMIT; ++i) {
-            if (supervisor->sessions[i].uid == uid &&
-                (operation == GARNET_END_USER || supervisor->sessions[i].id == session))
-                supervisor->sessions[i] = (struct registered_session){0};
-        }
         for (size_t i = 0; i < INSTANCE_LIMIT; ++i) {
             struct instance *instance = &supervisor->instances[i];
             if (!instance->definition || instance->uid != uid ||
-                (operation == GARNET_END_SESSION && instance->session != session))
+                (operation == GARNET_STOP_SCOPE && instance->session != session))
                 continue;
             instance->wanted = false;
             instance->retiring = true;

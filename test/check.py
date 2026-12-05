@@ -13,6 +13,7 @@ import time
 
 HELLO, START, STOP, STATUS, SHUTDOWN, END_SESSION, END_USER = range(1, 8)
 NEXT_EVENT = 8
+VERSION = 4
 STOPPED, STARTING, READY = range(3)
 UID = os.getuid() or 65534
 GID = os.getgid() or 65534
@@ -23,9 +24,9 @@ def exercise_peer(fd):
         channel.settimeout(3)
 
         def packet(operation, name="", owner=0, session=0):
-            channel.sendall(struct.pack("!BB32sII", 3, operation, name.encode(), owner, session))
+            channel.sendall(struct.pack("!BB32sII", VERSION, operation, name.encode(), owner, session))
             message = channel.recv(54)
-            assert len(message) == 54 and message[0] == 3
+            assert len(message) == 54 and message[0] == VERSION
             return message
 
         def request(operation, name="", owner=0, session=0):

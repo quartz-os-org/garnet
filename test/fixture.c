@@ -46,10 +46,8 @@ int main(int argc, char **argv)
 {
     if (argc > 1) {
         if (strcmp(argv[1], "session-probe") == 0) {
-            const char *runtime = getenv("XDG_RUNTIME_DIR");
-            const char *bus = getenv("DBUS_SESSION_BUS_ADDRESS");
-            if (!runtime || strcmp(runtime, "/run/user/65534") || !bus ||
-                strcmp(bus, "unix:path=/run/user/65534/bus") || !getenv("QUARTZ_SESSION_ID"))
+            if (!getenv("GARNET_SCOPE_ID") || getenv("QUARTZ_SESSION_ID") ||
+                getenv("XDG_RUNTIME_DIR") || getenv("DBUS_SESSION_BUS_ADDRESS"))
                 return 3;
             printf("session service running as %lu\n", (unsigned long)getuid());
             fflush(stdout);

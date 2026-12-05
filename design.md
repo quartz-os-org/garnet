@@ -1,6 +1,8 @@
 # garnet and quartz-core
 
-garnet runs as Linux PID 1 and supervises system and session processes.
+garnet is init only. It runs as Linux PID 1 and supervises processes.
+An opaque scope supplied by quartz-core groups processes for supervision
+and teardown. Garnet has no login, desktop, or session registry.
 quartz-core owns login, seats, session lifecycle, power policy, and service
 authorization. GNOME and native clients use the libquartz C API to reach
 quartz-core. corundum supplies permission decisions. quartz-core translates
