@@ -93,6 +93,10 @@ and orderly poweroff. The VM client still uses the prototype quartz-core UID
 policy and static libquartz build. GNOME login, corundum, and the published
 cross-release shared-library ABI belong to the separate integration work.
 
+## Contributing
+
+Read the [contribution guidelines](CONTRIBUTING.md) before proposing a change.
+
 ## License
 
 Original quartz code and documentation in this repository are available under the [MIT License](LICENSE). Third-party material and upstream-derived patches remain subject to their applicable licenses and notices.
